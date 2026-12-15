@@ -2,6 +2,10 @@ import ReactMarkdown from 'react-markdown';
 import React, { useState } from 'react';
 import './App.css';
 
+const devLog = (...args) => {
+  if (process.env.NODE_ENV !== 'production') console.error(...args);
+};
+
 async function callGroq(prompt) {
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
@@ -23,13 +27,22 @@ async function callGroq(prompt) {
     }),
   });
   const data = await res.json();
+  if (data.error) {
+    devLog('Fast request failed:', data.error);
+    throw new Error('REQUEST_FAILED');
+  }
   return data.choices[0].message.content;
 }
 
-async function callOpenRouter(prompt, model) {
+async function callOpenRouter(prompt, model, cfg) {
   const body = {
     model,
-    messages: [{ role: 'user', content: prompt }],
+    messages: [
+      { role: 'system', content: cfg.system },
+      { role: 'user', content: prompt },
+    ],
+    max_tokens: cfg.maxTokens,
+    temperature: 0.5,
   };
 
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -44,19 +57,48 @@ async function callOpenRouter(prompt, model) {
   });
   const data = await res.json();
   if (data.error) {
-    console.error(`OpenRouter error (${model}):`, data.error);
-    throw new Error(data.error.message || `OpenRouter error for ${model}`);
+    devLog('Request error:', model, data.error);
+    throw new Error('REQUEST_FAILED');
   }
-  if (!data.choices || !data.choices[0] || !data.choices[0].message || !data.choices[0].message.content) {
-    throw new Error(`No content returned from ${model}`);
+  if (!data.choices?.[0]?.message?.content) {
+    throw new Error('EMPTY_RESPONSE');
   }
   return data.choices[0].message.content;
 }
 
-const MODE_MODELS = {
-  balanced: 'inclusionai/ling-3.0-flash-vl:free',
-  detailed: 'nex-agi/nex-n2.5-mini:free',
-  code: 'nex-agi/nex-n2.5-pro:free',
+async function callOpenRouterWithFallback(prompt, cfg) {
+  for (const model of cfg.models) {
+    try {
+      return await callOpenRouter(prompt, model, cfg);
+    } catch (err) {
+      devLog('Attempt failed:', model, err.message);
+    }
+  }
+  throw new Error('REQUEST_FAILED');
+}
+
+const MODE_CONFIG = {
+  balanced: {
+    models: [
+      'nvidia/nemotron-3.5-lightning:free',
+      'nvidia/nemotron-3.5-super-vl:free',
+      'openrouter/free'
+    ],
+    system: 'You are an expert analyst and task automation agent. Give responses that match the complexity of the task.',
+    guidance: 'Target approximately 300-350 words. Answer the main question immediately. Explain key concepts and reasoning, include concrete examples, and use comparison tables or checklists when useful. Cover important nuances and practical implications. Maintain substantive depth while keeping sentences efficient. End with a clear recommendation. Do not sacrifice important information merely to save tokens.',
+    
+  },
+  detailed: {
+    models: ['nvidia/nemotron-3-ultra-550b-a55b:free', 'nvidia/nemotron-3.5-super-vl:free', 'openrouter/free'],
+    system: 'You are an expert analyst and task automation agent. Give responses that match the complexity of the task.',
+    guidance: 'Write a comprehensive, in-depth answer of roughly 800-1000 words. Use clear headings. Explain the underlying concepts and the why, give real-world examples and short code snippets where relevant, cover trade-offs, edge cases and common pitfalls, add a decision framework or step-by-step plan, and finish with a summary and next steps. For plans or roadmaps, use weekly modules with concepts, practice and resources.',
+    
+  },
+  code: {
+    models: ['particle-ai/particle-1:free', 'cohere/north-mini-code:free', 'openrouter/free'],
+    system: 'You are a senior software engineer. Write correct, idiomatic, complete, runnable code and explain it clearly. Include edge-case handling and don\'t truncate code blocks.',
+    
+  },
 };
 
 function parseAgentResponse(response) {
@@ -147,11 +189,10 @@ function App() {
     setPhase('planning');
 
     try {
-      const modeGuidance = mode === 'detailed'
-        ? 'Give a concise, high-quality answer with essential details only. Use structured sections. For plans/roadmaps, use weekly modules with concepts, practice, and resources. Avoid repetition and filler.'
-        : 'Provide a clear, balanced, and direct response.';
+      const cfg = MODE_CONFIG[mode];
+      const modeGuidance = cfg?.guidance || 'Provide a clear, balanced, and direct response.';
 
-      const promptText = `You are a helpful task automation agent.
+      const jsonPrompt = `You are a helpful task automation agent.
 User request: "${task}"
 
 Handling instructions:
@@ -172,9 +213,18 @@ Respond ONLY in this JSON format:
 }
 No markdown outside the JSON, no preamble, only valid JSON.`;
 
+const codePrompt = `User request: "${task}"
+
+Respond in Markdown only (no JSON). Structure your answer as:
+1. A short explanation of the approach and why you chose it.
+2. The complete, working code in fenced blocks with the language tag. Include comments and handle edge cases.
+3. A usage example with expected output.
+4. Time and space complexity, and any pitfalls or alternatives worth knowing.`;
+      const promptText = mode === 'code' ? codePrompt : jsonPrompt;
+
       const response = mode === 'fast'
         ? await callGroq(promptText)
-        : await callOpenRouter(promptText, MODE_MODELS[mode]);
+        : await callOpenRouterWithFallback(promptText, MODE_CONFIG[mode]);
 
       const parsed = parseAgentResponse(response);
 
@@ -187,8 +237,8 @@ No markdown outside the JSON, no preamble, only valid JSON.`;
       setResult(parsed.finalResult);
       setPhase('done');
     } catch (err) {
-      console.error('Agent error:', err);
-      setErrorMessage(err.message || 'Something went wrong');
+      devLog('Agent error:', err);
+      setErrorMessage('Something went wrong while processing your request');
       setPhase('error');
     }
   }
